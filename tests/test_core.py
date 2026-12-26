@@ -1,16 +1,17 @@
-"""Core tests for apk-anywhere. Runs with `python -m unittest` or `pytest`."""
+"""Core tests for apk-anywhere. Runs with ``python -m unittest`` or pytest."""
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from apk_anywhere import apk as apk_tools
-from apk_anywhere.backends import BACKENDS, QemuBackend, get_backend
-from apk_anywhere.backends import BackendError
-from apk_anywhere.cli import build_parser, detect_default_backend
+from apk_anywhere.backends import BACKENDS, BackendError, QemuBackend, get_backend
+from apk_anywhere.cli import _find_ready_backend, build_parser, detect_default_backend
 
 
 def make_apk(directory: Path, name: str = "test.apk", with_manifest: bool = True) -> Path:
@@ -71,18 +72,50 @@ class BackendTests(unittest.TestCase):
             get_backend("nonexistent")
 
     def test_qemu_ram_defaults_to_4096(self) -> None:
-        import os
-        os.environ.pop("APK_ANYWHERE_RAM_MB", None)
-        self.assertEqual(QemuBackend().ram_mb(), 4096)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(QemuBackend().ram_mb(), 4096)
 
     def test_qemu_ram_rejects_non_integer(self) -> None:
-        import os
-        os.environ["APK_ANYWHERE_RAM_MB"] = "lots"
-        try:
+        with patch.dict(os.environ, {"APK_ANYWHERE_RAM_MB": "lots"}):
             with self.assertRaises(BackendError):
                 QemuBackend().ram_mb()
-        finally:
-            os.environ.pop("APK_ANYWHERE_RAM_MB", None)
+
+    def test_qemu_ram_rejects_too_little_memory(self) -> None:
+        with patch.dict(os.environ, {"APK_ANYWHERE_RAM_MB": "512"}):
+            with self.assertRaises(BackendError):
+                QemuBackend().ram_mb()
+
+    def test_qemu_image_format_uses_extension(self) -> None:
+        backend = QemuBackend()
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(backend.image_format(Path("android.img")), "raw")
+            self.assertEqual(backend.image_format(Path("android.qcow2")), "qcow2")
+
+    def test_qemu_image_format_can_be_configured(self) -> None:
+        with patch.dict(os.environ, {"APK_ANYWHERE_IMAGE_FORMAT": "qcow2"}):
+            self.assertEqual(QemuBackend().image_format(Path("android.img")), "qcow2")
+
+    def test_qemu_image_format_rejects_unknown_value(self) -> None:
+        with patch.dict(os.environ, {"APK_ANYWHERE_IMAGE_FORMAT": "vdi"}):
+            with self.assertRaises(BackendError):
+                QemuBackend().image_format(Path("android.img"))
+
+    def test_qemu_on_arm_does_not_try_x86_kvm(self) -> None:
+        backend = QemuBackend()
+        with patch("apk_anywhere.backends.platform.machine", return_value="aarch64"), \
+             patch("apk_anywhere.backends.Path.exists", return_value=True), \
+             patch.dict(os.environ, {}, clear=True):
+            command = backend._qemu_command(Path("android.img"))
+        self.assertNotIn("-enable-kvm", command)
+
+    def test_qemu_adb_forward_is_loopback_only(self) -> None:
+        backend = QemuBackend()
+        with patch("apk_anywhere.backends.platform.machine", return_value="x86_64"), \
+             patch("apk_anywhere.backends.Path.exists", return_value=False), \
+             patch.dict(os.environ, {}, clear=True):
+            command = backend._qemu_command(Path("android.img"))
+        netdev = command[command.index("-netdev") + 1]
+        self.assertIn("hostfwd=tcp:127.0.0.1:5555-:5555", netdev)
 
 
 class CliTests(unittest.TestCase):
@@ -97,6 +130,28 @@ class CliTests(unittest.TestCase):
 
     def test_default_backend_is_known(self) -> None:
         self.assertIn(detect_default_backend(), BACKENDS)
+
+    def test_default_backend_falls_back_to_first_ready_backend(self) -> None:
+        class FakeBackend:
+            def __init__(self, ready: bool) -> None:
+                self.ready = ready
+
+            def is_available(self) -> tuple[bool, str]:
+                return self.ready, "ready" if self.ready else "not ready"
+
+        with patch("apk_anywhere.cli._backend_order", return_value=["waydroid", "qemu"]), \
+             patch("apk_anywhere.cli.get_backend", side_effect=lambda name: FakeBackend(name == "qemu")):
+            self.assertEqual(_find_ready_backend(), "qemu")
+
+    def test_default_backend_reports_when_none_are_ready(self) -> None:
+        class FakeBackend:
+            def is_available(self) -> tuple[bool, str]:
+                return False, "missing test dependency"
+
+        with patch("apk_anywhere.cli._backend_order", return_value=["waydroid", "qemu"]), \
+             patch("apk_anywhere.cli.get_backend", return_value=FakeBackend()):
+            with self.assertRaisesRegex(BackendError, "No Android backend is ready"):
+                _find_ready_backend()
 
 
 if __name__ == "__main__":

@@ -3,30 +3,53 @@
 from __future__ import annotations
 
 import argparse
-import platform
 import shutil
 import sys
 from pathlib import Path
 
 from . import __version__
 from . import apk as apk_tools
-from .backends import Backend, BackendError, BACKENDS, RunOptions, get_backend
+from .backends import BackendError, BACKENDS, RunOptions, get_backend
+from .platform_info import detect, describe
+
+
+def _backend_order() -> list[str]:
+    """Return backend preference order for the current host."""
+    return ["waydroid", "qemu"] if sys.platform.startswith("linux") else ["qemu", "waydroid"]
 
 
 def detect_default_backend() -> str:
-    """Pick Waydroid on Linux (including Raspberry Pi OS), QEMU everywhere else."""
-    if sys.platform.startswith("linux"):
-        return "waydroid"
-    return "qemu"
+    """Choose the first ready backend, or the platform's preferred backend."""
+    order = _backend_order()
+    for name in order:
+        if get_backend(name).is_available()[0]:
+            return name
+    return order[0]
+
+
+def _find_ready_backend() -> str:
+    failures: list[str] = []
+    for name in _backend_order():
+        ok, reason = get_backend(name).is_available()
+        if ok:
+            return name
+        failures.append(f"{name}: {reason}")
+    details = "; ".join(failures)
+    raise BackendError(
+        "No Android backend is ready. Run 'python -m apk_anywhere doctor' for details. "
+        f"Detected: {details}"
+    )
 
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
     print(f"apk-anywhere {__version__}")
-    print(f"Python:        {sys.version.split()[0]}")
-    print(f"OS:            {platform.system()} {platform.release()}")
-    print(f"Machine:       {platform.machine()}")
+    print(f"Python: {sys.version.split()[0]}")
+    print()
+    info = detect()
+    for line in describe(info):
+        print(line)
     print(f"Default backend: {detect_default_backend()}")
-    print(f"aapt:          {shutil.which('aapt') or shutil.which('aapt2') or 'not found (package detection disabled)'}")
+    print(f"Package tools:   {shutil.which('aapt') or shutil.which('aapt2') or 'not found'}")
     print()
     print("Backends:")
     for name in BACKENDS:
@@ -39,19 +62,17 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     try:
         apk_path = apk_tools.validate(args.apk)
-    except apk_tools.ApkError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
-    backend_name = args.backend or detect_default_backend()
-    try:
-        backend: Backend = get_backend(backend_name)
+        backend_name = args.backend or _find_ready_backend()
+        backend = get_backend(backend_name)
         options = RunOptions(
             apk_path=apk_path,
             package=args.package,
             aapt=args.aapt or shutil.which("aapt") or shutil.which("aapt2"),
         )
         backend.run(options)
+    except apk_tools.ApkError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except BackendError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -61,7 +82,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="apk-anywhere",
-        description="Run Android .apk files on any OS, including Raspberry Pi OS.",
+        description="Install and launch Android APKs using an available Android runtime.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -71,19 +92,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = subparsers.add_parser("run", help="Install an APK and launch it.")
     run.add_argument("apk", type=Path, help="Path to the .apk file.")
-    run.add_argument(
-        "--backend",
-        choices=sorted(BACKENDS),
-        help="Force a backend instead of auto-detecting one.",
-    )
-    run.add_argument("--package", help="Package name to launch, if auto-detection fails.")
+    run.add_argument("--backend", choices=sorted(BACKENDS), help="Force a backend instead of auto-detecting one.")
+    run.add_argument("--package", help="Package name to launch if it cannot be read from the APK.")
     run.add_argument("--aapt", help="Path to the aapt or aapt2 binary.")
     run.set_defaults(func=cmd_run)
-
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
     return args.func(args)

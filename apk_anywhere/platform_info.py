@@ -24,11 +24,11 @@ class PlatformInfo:
 
     @property
     def is_64bit_arm(self) -> bool:
-        return self.machine in ("aarch64", "arm64")
+        return self.machine.lower() in ("aarch64", "arm64")
 
     @property
     def is_x86_64(self) -> bool:
-        return self.machine in ("x86_64", "AMD64")
+        return self.machine.lower() in ("x86_64", "amd64")
 
 
 def _read_text(path: str) -> str:
@@ -39,10 +39,9 @@ def _read_text(path: str) -> str:
 
 
 def _detect_raspberry_pi() -> bool:
-    model = _read_text("/proc/device-tree/model")
-    if "Raspberry Pi" in model:
-        return True
-    return "Raspberry Pi" in _read_text("/proc/cpuinfo")
+    return "Raspberry Pi" in (
+        _read_text("/proc/device-tree/model") + _read_text("/proc/cpuinfo")
+    )
 
 
 def _detect_wsl() -> bool:
@@ -50,21 +49,26 @@ def _detect_wsl() -> bool:
 
 
 def _detect_binder() -> bool:
-    # Binder appears as /dev/binderfs or /dev/binder depending on the kernel setup.
     return any(
-        os.path.exists(p)
-        for p in ("/dev/binder", "/dev/binderfs/binder", "/dev/anbox-binder")
+        os.path.exists(path)
+        for path in ("/dev/binder", "/dev/binderfs/binder", "/dev/anbox-binder")
     )
 
 
 def _find_tools() -> dict[str, str | None]:
-    names = ["waydroid", "adb", "aapt", "qemu-system-x86_64", "qemu-system-aarch64"]
+    names = (
+        "waydroid",
+        "adb",
+        "aapt",
+        "aapt2",
+        "qemu-system-x86_64",
+        "qemu-system-aarch64",
+    )
     return {name: shutil.which(name) for name in names}
 
 
 def detect() -> PlatformInfo:
-    system = platform.system()
-    info = PlatformInfo(system=system, machine=platform.machine())
+    info = PlatformInfo(system=platform.system(), machine=platform.machine())
     if info.is_linux:
         info.is_raspberry_pi = _detect_raspberry_pi()
         info.is_wsl = _detect_wsl()
@@ -82,5 +86,5 @@ def describe(info: PlatformInfo) -> list[str]:
         f"Binder kernel: {'present' if info.binder_present else 'missing'}",
     ]
     for name, path in info.tools.items():
-        lines.append(f"{name + ':':<24}{path or 'not found'}")
+        lines.append(f"{name + ':':<28}{path or 'not found'}")
     return lines
