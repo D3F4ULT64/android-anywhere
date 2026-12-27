@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import sys
 from pathlib import Path
@@ -19,6 +18,15 @@ def _backend_order() -> list[str]:
     return ["waydroid", "qemu"] if sys.platform.startswith("linux") else ["qemu", "waydroid"]
 
 
+def detect_default_backend() -> str:
+    """Choose the first ready backend, or the platform's preferred backend."""
+    order = _backend_order()
+    for name in order:
+        if get_backend(name).is_available()[0]:
+            return name
+    return order[0]
+
+
 def _find_ready_backend() -> str:
     failures: list[str] = []
     for name in _backend_order():
@@ -27,7 +35,7 @@ def _find_ready_backend() -> str:
             return name
         failures.append(f"{name}: {reason}")
     raise BackendError(
-        "No legacy APK-install backend is ready. "
+        "No Android backend is ready. Run 'python -m apk_anywhere doctor' for details. "
         f"Detected: {'; '.join(failures)}"
     )
 
